@@ -97,7 +97,7 @@ internal static class AstraLauncher
     }
 
     sealed class Settings {
-        public double volume=.8;
+        public double volume=.86;
         public bool fade=false;
         public double seconds=IntroSeconds;
         public Settings() {}
@@ -119,140 +119,231 @@ internal static class AstraLauncher
             (key==Key.Space || key==Key.Return || key==Key.Escape);
     }
 
-    static void Run() {
-        var app=new Application();
+    // The layout probe is optional. A stalled provider never blocks playback or input.
+    sealed class LayoutWatch {
+        int busy;
+        readonly object sync=new object();
+        ShellLayout last;
+        IntPtr window;
+        long seen;
+        internal void Poll(IntPtr target) {
+            if(target==IntPtr.Zero || System.Threading.Interlocked.CompareExchange(ref busy,1,0)!=0)return;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+                try{
+                    var view=ShellLayout.Probe(target);
+                    lock(sync){last=view;window=target;seen=Stopwatch.GetTimestamp();}
+                }finally{System.Threading.Interlocked.Exchange(ref busy,0);}
+            });
+        }
+        internal ShellLayout Read(IntPtr target) {
+            lock(sync){
+                return window==target && Stopwatch.GetTimestamp()-seen<2*Stopwatch.Frequency?last:null;
+            }
+        }
+    }
+    static void Run()
+    {
         var opt=Settings.Read();
-        string media=Path.Combine(Folder,"media");
-        string movie=Path.Combine(media,"intro.mp4");
-        var stage=new Stage(Path.Combine(media,"portrait.png"),opt.fade);
-        var video=stage.Video;
-        video.Volume=opt.volume;video.IsMuted=verify;
-        var window=new Window {
-            Title="Astra · Codex",Width=800,Height=500,
-            WindowStartupLocation=WindowStartupLocation.Manual,
-            Background=Brushes.Transparent,WindowStyle=WindowStyle.None,
-            AllowsTransparency=true,ResizeMode=ResizeMode.NoResize,
-            ShowInTaskbar=false,Topmost=launch,ShowActivated=!verify,Opacity=0,Content=stage
+        string videoFile=Path.Combine(Folder,"media","intro.mp4");
+        string picture=Path.Combine(Folder,"media","portrait.png");
+        bool customMovie=File.Exists(videoFile);
+        bool still=!customMovie && File.Exists(picture);
+        bool custom=still || customMovie;
+        string path=customMovie ? videoFile : Path.Combine(Folder,"Codex.mp4");
+        var app = new Application();
+        var player = new MediaElement {
+            LoadedBehavior=MediaState.Manual, UnloadedBehavior=MediaState.Close,
+            Stretch=Stretch.Uniform, Volume=opt.volume, IsMuted=verify, ScrubbingEnabled=true
         };
-        bool probe=launch||liveTest;
-        var placement=new SplashPlacement(window,probe,verify);
+        var panel=new AstraScene(Folder,player,opt.fade,custom,picture);
+        var plate=panel.Plate;
+        var hold=panel.Hold;
+        var layoutWatch=new LayoutWatch();
+        var layout=new ShellLayout();
+        IntPtr revealed=IntPtr.Zero;
+        double nextLayout=0,leaveAt=-1,nextFocus=0;
+        bool passing=false;
+        var win=new Window {
+            Title="Codex · ASTRA",Width=800,Height=450,
+            WindowStartupLocation=WindowStartupLocation.Manual,
+            Background=Brushes.Transparent,WindowStyle=WindowStyle.None,AllowsTransparency=true,ResizeMode=ResizeMode.NoResize,
+            ShowInTaskbar=false,Topmost=launch,ShowActivated=!verify,Opacity=0,Content=panel
+        };
+        var placement=new SplashPlacement(win,launch || liveTest,verify);
         var watch=new ReadyWatch();
         var clock=new Stopwatch();
-        var timer=new DispatcherTimer {Interval=TimeSpan.FromMilliseconds(16)};
-        bool done=false,started=false,passed=false;
-        bool playing=File.Exists(movie);
-        double introEnd=playing?-1:opt.seconds,releaseAt=-1,nextPoll=0,nextFit=0,nextFocus=0;
-        double lastMove=0,maxPosition=0,videoStart=-1;
-        int heldFrames=0, frames=0;
-        IntPtr revealed=IntPtr.Zero;
-        Action finish=delegate{
+        var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(16)};
+        double duration=0,furthest=0,nextProbe=0,nextFit=0,lastAdvance=0,tailAt=-1,endedAt=-1,fadeAt=-1;
+        bool done=false,decoded=false,opened=false;
+        int animatedFrames=0;
+        bool probe=launch || liveTest;
+        Action finish=delegate {
             if(done)return;
-            done=true; timer.Stop();
-            if(launch && placement.Target!=IntPtr.Zero){
-                placement.Save();
-                var mine=new System.Windows.Interop.WindowInteropHelper(window).Handle;
-                if(GetForegroundWindow()==mine && IsWindow(placement.Target))
-                    SetForegroundWindow(placement.Target);
+            done=true;timer.Stop();
+            // Only pass our own foreground slot to the app. Don't pull the user
+            // out of a different program if they have already switched away.
+            if(launch)placement.Save();
+            if(launch && watch.ReadyFor(placement.Target)){
+                IntPtr handle=placement.Target;
+                if(handle!=IntPtr.Zero && IsWindow(handle) &&
+                  GetForegroundWindow()==new System.Windows.Interop.WindowInteropHelper(win).Handle)
+                    SetForegroundWindow(handle);
             }
-            window.Close();
+            win.Close();
         };
-        Action stopMovie=delegate{
-            if(!playing)return;
-            playing=false;
-            video.Opacity=0; video.Close();
-            introEnd=clock.Elapsed.TotalSeconds+.52;
+        Action observe=delegate {
+            var len=player.NaturalDuration;
+            if(len.HasTimeSpan && len.TimeSpan.TotalSeconds>0)duration=len.TimeSpan.TotalSeconds;
+            double pos=player.Position.TotalSeconds;
+            if(pos>furthest+.0001){furthest=pos;lastAdvance=clock.Elapsed.TotalSeconds;}
+            if(player.HasVideo && (customMovie || player.HasAudio) && duration>0)decoded=true;
         };
-        video.MediaFailed+=delegate{
-            if(playing && !done){if(verify)exitCode=7;stopMovie();}
+        Action end=delegate {
+            if(done || endedAt>=0)return;
+            if(!still)observe();
+            endedAt=clock.Elapsed.TotalSeconds;
+            if(verify && (!decoded || furthest<duration-.16 || endedAt<duration-.25)){
+                exitCode=7;finish();return;
+            }
+            if(plate==null){ if(verify)exitCode=8;finish();return; }
+            if(tailAt<0)tailAt=endedAt;
+            hold.Opacity=1;player.Visibility=Visibility.Hidden;
+            player.Close();
         };
-        video.MediaEnded+=delegate{if(!done)stopMovie();};
-        window.PreviewMouseDown+=(s,e)=>{if(!passed)e.Handled=true;};
-        window.PreviewKeyDown+=(s,e)=>{
-            if(!passed && Skip(e.Key,Keyboard.Modifiers,e.IsRepeat)){e.Handled=true;finish();}
+        // The film has no clickable controls. Keep shortcuts local to this window.
+        win.PreviewMouseDown+=(sender,e)=>{if(!passing)e.Handled=true;};
+        win.PreviewKeyDown+=(sender,e)=>{
+            if(done || passing || !Skip(e.Key,Keyboard.Modifiers,e.IsRepeat))return;
+            e.Handled=true;
+            finish();
         };
-        window.Closed+=delegate{done=true;timer.Stop();video.Close();StartOnce();};
-        timer.Tick+=delegate{
+        win.Closed+=delegate{done=true;timer.Stop();StartOnce();player.Close();};
+        player.MediaOpened+=delegate{if(!done)observe();};
+        player.MediaFailed+=delegate{if(!done && endedAt<0){if(verify)exitCode=3;finish();}};
+        player.MediaEnded+=delegate{end();};
+        timer.Tick+=delegate {
             if(done)return;
             double now=clock.Elapsed.TotalSeconds;
             if(now>=nextFit){
-                nextFit=now+.05;
+                nextFit=now+.045;
                 if(!placement.Update(now)){if(verify)exitCode=12;finish();return;}
-                if(launch && !passed && !window.IsActive && now>=nextFocus &&
-                    placement.Target!=IntPtr.Zero && GetForegroundWindow()==placement.Target){
-                    nextFocus=now+.45;
-                    window.Activate();
+                // Electron can take focus as it opens under the film. Only reclaim
+                // it from the covered client, never from a different application.
+                if(launch && !passing && !win.IsActive && now>=nextFocus &&
+                   placement.Target!=IntPtr.Zero && GetForegroundWindow()==placement.Target){
+                    nextFocus=now+.35;
+                    win.Activate();
                 }
             }
-            if(probe && !passed && now>=nextPoll){
-                nextPoll=now+.42;
-                watch.Poll(placement.Target);
+            if(probe && now>=nextLayout && (tailAt>=0 || furthest>=10.4)){
+                nextLayout=now+(passing?.44:.68);
+                layoutWatch.Poll(placement.Target);
             }
-            if(playing) {
-                var duration=video.NaturalDuration;
-                double p=video.Position.TotalSeconds;
-                if(p>maxPosition+.001){maxPosition=p;lastMove=now;}
-                if(video.HasVideo && p>.001 && duration.HasTimeSpan){
-                    if(videoStart<0)videoStart=now;
-                    double len=duration.TimeSpan.TotalSeconds;
-                    video.Opacity=Orbit.Ease((now-videoStart)/.16)*Orbit.Ease((len-p)/.46);
-                    if(p>=len || (len-p<.1 && now-lastMove>.19))stopMovie();
+            if(probe && !passing && now>=nextProbe){
+                nextProbe=now+.41;watch.Poll(placement.Target);
+            }
+            if(endedAt<0 && still){
+                furthest=Math.Min(duration,now);
+                if(now>=duration)end();
+            }else if(endedAt<0){
+                observe();
+                // Blend before the baked-in black fade, leaving the soundtrack untouched.
+                if(plate!=null && duration>0 && furthest>=duration-.67){
+                    if(tailAt<0)tailAt=now;
+                    hold.Opacity=Math.Min(1,Math.Max(0,(furthest-(duration-.67))/.16));
                 }
-                if(playing && (now-lastMove>4 || now>124)){
-                    if(verify)exitCode=7;
-                    stopMovie();
+                if(duration>0 && (furthest>=duration ||
+                    (furthest>=duration-.10 && now-lastAdvance>.135)))end();
+                else if(now-lastAdvance>4.5 || now>124){if(verify)exitCode=7;finish();return;}
+            }
+            if(done)return;
+            if(tailAt>=0 && plate!=null && !panel.Released){
+                plate.Advance(now-tailAt);
+                if(endedAt>=0)animatedFrames++;
+            }
+            double tail=tailAt<0?-1:now-tailAt;
+            double waited=endedAt<0?-1:now-endedAt;
+            if(endedAt>=0 && fadeAt<0) {
+                bool ready=probe?watch.ReadyFor(placement.Target):(!simulateWait || waited>=(verify?3.0:5.0));
+                if(exitCode==5){finish();return;}
+                if(ready && tail>=.93){
+                    fadeAt=now; revealed=placement.Target;
+                    layout=layoutWatch.Read(revealed)??new ShellLayout();
                 }
             }
-            double waited=playing?-1:now-introEnd;
-            if(waited>=0 && releaseAt<0) {
-                bool ready=probe?watch.ReadyFor(placement.Target):(!simulateWait || waited>=3);
-                if(ready){releaseAt=now;revealed=placement.Target;}
-                else heldFrames++;
-                // Give control back if the system cannot expose a usable app window.
-                if(waited>(verify?19:25)){if(verify)exitCode=10;finish();return;}
+            double release=fadeAt<0?-1:now-fadeAt;
+            if(release>=0 && !passing && probe &&
+                (revealed!=placement.Target || !watch.ReadyFor(revealed))) {
+                fadeAt=-1;release=-1;
             }
-            double release=releaseAt<0?-1:now-releaseAt;
-            if(release>=0 && !passed){
-                if(!YieldInput(window,revealed)){if(verify)exitCode=11;finish();return;}
-                passed=true;
+            if(release>=AstraScene.OpenAt && !passing){
+                if(!YieldInput(win,revealed)){ if(verify)exitCode=11;finish();return; }
+                passing=true;
             }
-            if(passed && launch && (placement.Target!=revealed || GetForegroundWindow()!=revealed)){
+            if(passing && launch && (placement.Target!=revealed || GetForegroundWindow()!=revealed)){
                 finish();return;
             }
-            stage.Draw(now,waited,release);
-            frames++;
-            if(release>=Stage.End) {
-                if(verify && exitCode!=7){
-                    bool ok=frames>=8 && passed;
-                    if(liveTest)ok=ok && placement.LiveMatches>3 && revealed!=IntPtr.Zero;
-                    if(simulateWait)ok=ok && heldFrames>8 && releaseAt-introEnd>=2.99;
-                    if(File.Exists(movie))ok=ok && videoStart>=0;
-                    exitCode=ok?0:9;
+            panel.Draw(furthest,tail,release,waited,layout);
+            if(release>=AstraScene.ClearAt){
+                if(verify){
+                    bool pass=decoded && tailAt>=0 && tailAt<endedAt-.12 && animatedFrames>=4 &&
+                       passing && panel.Released && (custom || (panel.HasPortrait && panel.Docked));
+                    if(liveTest)pass=pass && placement.LiveMatches>10 && revealed!=IntPtr.Zero;
+                    if(simulateWait)pass=pass && fadeAt-endedAt>=2.99 && animatedFrames>=28;
+                    else if(!liveTest)pass=pass && fadeAt-endedAt<1.75;
+                    exitCode=pass?0:9;
+                    finish();return;
                 }
-                finish();
+                // Keep the right-side artwork only while the real home view is positively
+                // recognized. A resumed thread gets just a short, nonblocking afterglow.
+                if(leaveAt<0) {
+                    if(!layout.Home || !launch)leaveAt=fadeAt+1.49;
+                    else {
+                        var latest=layoutWatch.Read(revealed);
+                        if(latest==null || !latest.Home || release>90)leaveAt=now;
+                        else {layout=latest;timer.Interval=TimeSpan.FromMilliseconds(70);}
+                    }
+                }
+                if(leaveAt>=0){
+                    timer.Interval=TimeSpan.FromMilliseconds(16);
+                    double u=Math.Min(1,Math.Max(0,(now-leaveAt)/(layout.Home?.27:.84)));
+                    panel.Opacity=1-u*u*(3-2*u);
+                    if(u>=1){finish();return;}
+                }
             }
+            // If UI Automation cannot expose a usable window, yield to the app anyway.
+            if(!passing && waited>(verify?19:25)){if(verify)exitCode=10;finish();}
         };
-        window.ContentRendered+=delegate{
-            if(started || done)return;
-            started=true;clock.Restart();placement.Update(0);
-            stage.Draw(0,-1,-1);
-            if(!verify)window.Opacity=1;
+        win.ContentRendered+=delegate {
+            if(done || opened)return;
+            opened=true;clock.Restart();
+            placement.Update(0);
+            panel.Draw(0,-1,-1,-1,layout);
+            if(!verify)win.Opacity=1;
+            // The animation and the real app run in parallel, including preparation time.
             StartOnce();
             if(exitCode==5){finish();return;}
-            if(playing){
-                try{video.Source=new Uri(movie);video.Play();}
-                catch{if(verify)exitCode=7;stopMovie();}
+            if(still){
+                decoded=true; duration=opt.seconds; tailAt=0;
+                hold.Opacity=1; player.Visibility=Visibility.Hidden;
+            }else{
+                player.Source=new Uri(path);player.Play();
             }
             timer.Start();
         };
-        app.Run(window);
+        app.Run(win);
     }
-
     [STAThread]
     static int Main(string[] args) {
         AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges",false);
         if(args.Length>1)return 1;
         string mode=args.Length==0?"":args[0];
-        if(mode=="--check")return IsInstalled()?0:5;
+        if(mode=="--check"){
+            if(!IsInstalled())return 5;
+            foreach(string name in new[]{"Codex.mp4","AstraHold.png","AstraPortrait.png"})
+                if(!File.Exists(Path.Combine(Folder,name)))return 2;
+            return 0;
+        }
         launch=mode=="";
         simulateWait=mode=="--verify-wait" || mode=="--preview-wait";
         liveTest=mode=="--verify-live";

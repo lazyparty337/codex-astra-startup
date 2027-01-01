@@ -109,7 +109,7 @@ internal sealed class SplashPlacement
         int preference=maximized?1:2; // square when maximized, rounded otherwise
         if(preference!=corners){
             DwmSetWindowAttribute(hwnd,33,ref preference,4);
-            var scene=overlay.Content as Stage;
+            var scene=overlay.Content as AstraScene;
             if(scene!=null)scene.Corners(maximized);
             corners=preference;
         }

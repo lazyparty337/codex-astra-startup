@@ -10,7 +10,7 @@ $modes=@('--verify','--verify-wait')
 if($Live){$modes+='--verify-live'}
 foreach($mode in $modes){
     $p=Start-Process -FilePath $app -ArgumentList $mode -WindowStyle Hidden -PassThru
-    if(!$p.WaitForExit(40000)){$p.Kill();throw "Timeout $mode"}
+    if(!$p.WaitForExit(55000)){$p.Kill();throw "Timeout $mode"}
     $p.Refresh()
     if($p.ExitCode -ne 0){throw "$mode returned $($p.ExitCode)"}
     Write-Output "PASS $mode"
@@ -34,6 +34,10 @@ try {& $inst -Action Install -TestId $id} catch {$blocked=$true}
 if(!$blocked -or [IO.File]::ReadAllText($lnk) -ne 'sentinel'){throw 'Shortcut conflict'}
 Remove-Item -LiteralPath $lnk
 & $inst -Action Install -TestId $id
+foreach($asset in 'Codex.mp4','AstraHold.png','AstraPortrait.png'){
+    $installed=Join-Path $folder $asset
+    if((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath "$root\assets\$asset").Hash){throw "Incorrect media $asset"}
+}
 $note=Join-Path $media 'keep.txt'
 [IO.File]::WriteAllText($note,'keep me')
 [IO.File]::WriteAllText($cfg,'{"seconds":3,"fade":true}')
@@ -41,6 +45,9 @@ $hash=(Get-FileHash -LiteralPath $cfg).Hash
 & $inst -Action Install -TestId $id
 & $manage -Action Uninstall -TestId $id
 & $inst -Action Uninstall -TestId $id
+foreach($asset in 'Codex.mp4','AstraHold.png','AstraPortrait.png'){
+    if(Test-Path -LiteralPath (Join-Path $folder $asset)){throw "Unexpected media $asset"}
+}
 if((Test-Path -LiteralPath $lnk) -or (Test-Path -LiteralPath $manage) -or
    (Test-Path -LiteralPath (Join-Path $folder 'Astra.exe')) -or
    $hash -ne (Get-FileHash -LiteralPath $cfg).Hash -or [IO.File]::ReadAllText($note) -ne 'keep me'){

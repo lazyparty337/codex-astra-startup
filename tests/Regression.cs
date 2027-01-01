@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -8,11 +9,12 @@ class Regression {
     static void Require(bool ok,string test) {
         if(!ok)throw new Exception(test);
     }
-    static byte[] Render(Stage stage,int w,int h,double t,double release) {
+    static byte[] Render(AstraScene stage,int w,int h,double t,double release) {
         stage.Measure(new Size(w,h));
         stage.Arrange(new Rect(0,0,w,h));
         stage.UpdateLayout();
-        stage.Draw(t,-1,release);
+        stage.Plate.Advance(t);
+        stage.Draw(13.0,t,release,t-.67,new ShellLayout());
         var image=new RenderTargetBitmap(w,h,96,96,PixelFormats.Pbgra32);
         image.Render(stage);
         var pixels=new byte[w*h*4];
@@ -34,16 +36,24 @@ class Regression {
         foreach(int w in new[]{380,680,960}){
             const int h=460;
             foreach(bool fade in new[]{false,true}){
-                var panel=new Stage(null,fade);
+                var video=new MediaElement {Visibility=Visibility.Hidden,LoadedBehavior=MediaState.Manual,IsMuted=true};
+                var panel=new AstraScene(AppDomain.CurrentDomain.BaseDirectory,video,fade);
+                Require(panel.HasPortrait && panel.Plate!=null,"two plates");
+                panel.Hold.Opacity=1;
                 var a=Render(panel,w,h,4,-1);
                 var b=Render(panel,w,h,8,-1);
-                int changes=0;
-                for(int i=0;i<a.Length;i++)if(Math.Abs(a[i]-b[i])>4)changes++;
-                Require(changes>500,"waiting motion");
+                int left=0,right=0;
+                for(int i=0;i<a.Length;i+=4){
+                    if(Math.Abs(a[i+1]-b[i+1])<=2)continue;
+                    int x=i/4%w;
+                    if(x<w*.45)left++;
+                    if(x>w*.60)right++;
+                }
+                Require(left>30 && right>500 && panel.Docked,"moving mark and portrait");
                 Require(Visible(b)>w*h*.96,"unbroken cover");
-                Require(Visible(Render(panel,w,h,9,Stage.End))<w*h*.01,"revealed");
+                Require(Visible(Render(panel,w,h,9,AstraScene.ClearAt))<w*h*.01 && panel.Released,"revealed");
             }
         }
-        Console.WriteLine("PASS: skip keys, modifiers, waiting motion, 3 sizes, both transitions");
+        Console.WriteLine("PASS: skip keys, modifiers, moving wordmark and character, 3 sizes, both transitions");
     }
 }

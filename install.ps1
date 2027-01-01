@@ -25,8 +25,10 @@ $manager=Join-Path $root 'manage.ps1'
 $config=Join-Path $root 'settings.json'
 $media=Join-Path $root 'media'
 $owner='CodexAstra.Windows.v1'
+$assets=@('Codex.mp4','AstraHold.png','AstraPortrait.png')
+$bundled=@($assets | ForEach-Object {Join-Path $root $_})
 $utf8=New-Object System.Text.UTF8Encoding($false)
-$defaultSettings='{"volume":0.8,"seconds":4.8,"fade":false}'
+$defaultSettings='{"volume":0.86,"seconds":4.8,"fade":false}'
 $mutex=New-Object System.Threading.Mutex($false,'Local\CodexAstraSetup')
 $locked=$false
 
@@ -66,6 +68,17 @@ function Read-AstraState {
         $expected=if($file -eq $exe){$record.app}else{$record.manager}
         if((Get-AstraDigest $file) -ne $expected){throw "检测到文件变更，已停止操作 $file"}
     }
+    # Version 1.0 did not own any of the three bundled media paths.
+    if($record.PSObject.Properties['assets']){
+        foreach($name in $assets){
+            $path=Join-Path $root $name
+            if((Get-AstraDigest $path) -ne $record.assets.$name){throw "发行素材变更，已停止操作 $path"}
+        }
+    }elseif($Action -in @('Check','Install')){
+        foreach($file in $bundled){
+            if(Test-Path -LiteralPath $file){throw "现有文件不会被覆盖 $file"}
+        }
+    }
     return $record
 }
 function Test-AstraLink($Record){
@@ -86,7 +99,7 @@ function Confirm-AstraInstall {
 try {
     try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true}
     if(!$locked){throw '另一个安装或还原任务正在运行。'}
-    foreach($path in @($root,$state,$exe,$manager,$config,$media,$link)){Assert-AstraRegularPath $path}
+    foreach($path in (@($root,$state,$exe,$manager,$config,$media,$link)+$bundled)){Assert-AstraRegularPath $path}
     if($Action -ne 'Uninstall'){Assert-AstraClient}
     if($Action -eq 'Check'){
         Write-Output "安装位置 $root"
@@ -119,6 +132,9 @@ try {
         if((Test-Path -LiteralPath $cache -PathType Leaf) -and
             (Get-Item -LiteralPath $cache).Length -lt 160 -and
             [IO.File]::ReadAllText($cache) -match '^(-?\d+,){4}[01]$'){Remove-Item -LiteralPath $cache}
+        if($record.PSObject.Properties['assets']){
+            foreach($file in $bundled){Remove-Item -LiteralPath $file}
+        }
         foreach($f in @($exe,$manager,$state)){Remove-Item -LiteralPath $f}
         foreach($d in @($media,$root)){
             if((Test-Path -LiteralPath $d -PathType Container) -and !(Get-ChildItem -LiteralPath $d -Force)){
@@ -155,14 +171,23 @@ try {
             if(!(Test-Path -LiteralPath $d)){$null=[IO.Directory]::CreateDirectory($d);$newDirs+=$d}
             elseif(!(Test-Path -LiteralPath $d -PathType Container)){throw "目标目录被文件占用 $d"}
         }
-        foreach($file in @($exe,$manager,$state)){
-            if($updating){[IO.File]::Copy($file,(Join-Path $work ("old-"+[IO.Path]::GetFileName($file))))}
+        $hadAssets=$updating -and ($null -ne $old.PSObject.Properties['assets'])
+        foreach($file in (@($exe,$manager,$state)+$bundled)){
+            if($updating -and ($file -notin $bundled -or $hadAssets)){[IO.File]::Copy($file,(Join-Path $work ("old-"+[IO.Path]::GetFileName($file))))}
             elseif(Test-Path -LiteralPath $file){throw "文件已存在 $file"}
         }
         foreach($file in @($exe,$manager)){
             $source=if($file -eq $exe){$built}else{$PSCommandPath}
             [IO.File]::Copy($source,$file,$updating)
             $touched+=$file
+        }
+        $assetHashes=@{}
+        foreach($name in $assets){
+            $source=Join-Path $work $name
+            $dest=Join-Path $root $name
+            $assetHashes[$name]=Get-AstraDigest $source
+            [IO.File]::Copy($source,$dest,$hadAssets)
+            $touched+=$dest
         }
         if(!(Test-Path -LiteralPath $config)){
             [IO.File]::WriteAllText($config,$defaultSettings,$utf8)
@@ -179,7 +204,7 @@ try {
             [IO.File]::Copy($tmpLink,$link,$false)
             $touched+=$link
         }
-        $info=@{owner=$owner;app=(Get-AstraDigest $exe);manager=(Get-AstraDigest $manager);link=(Get-AstraDigest $link)}
+        $info=@{owner=$owner;assets=$assetHashes;app=(Get-AstraDigest $exe);manager=(Get-AstraDigest $manager);link=(Get-AstraDigest $link)}
         $next=Join-Path $work 'next.json'
         [IO.File]::WriteAllText($next,($info|ConvertTo-Json),$utf8)
         [IO.File]::Copy($next,$state,$updating)
@@ -197,6 +222,10 @@ try {
             }
             [array]::Reverse($newDirs)
             foreach($d in $newDirs){if(!(Get-ChildItem -LiteralPath $d -Force)){[IO.Directory]::Delete($d,$false)}}
+        }
+        foreach($name in $assets){
+            [IO.File]::Delete((Join-Path $work $name))
+            [IO.File]::Delete((Join-Path $work ("old-"+$name)))
         }
         foreach($name in @('next.json','Astra.exe','Astra.lnk','old-Astra.exe','old-install.json','old-manage.ps1')){
             [IO.File]::Delete((Join-Path $work $name))
